@@ -38,7 +38,7 @@
 #define ADAPTER_NAME "ID-5200 Link"    // BLE name shown in RadioMail / aprs.fi
 
 #define FIRMWARE_VERSION_MAJOR 0
-#define FIRMWARE_VERSION_MINOR 4
+#define FIRMWARE_VERSION_MINOR 5
 #define FIRMWARE_VERSION_PATCH 0
 
 #define DEVICE_NAMESPACE "id5200-hw"

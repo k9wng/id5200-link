@@ -94,6 +94,14 @@ void Bridge::perform()
   bleStateMachine.update();
   btcStateMachine.update();
 
+  // Start the session first, so a frequency request that arrived with the
+  // connection is handled after it (and wins over the APRS default).
+  if (isReady() && !sessionActive)
+  {
+    sessionActive = true;
+    startSession();
+  }
+
   // Process commands received from BLE (or queued by auto-pair)
   while (!cmdQueue.isEmpty())
   {
@@ -103,10 +111,21 @@ void Bridge::perform()
   }
   processingCmdQueue = false;
 
-  if (isReady() && !sessionActive)
+  if (sessionActive && aprsTunePending)
   {
-    sessionActive = true;
-    startSession();
+    int kind = heldTxLen > 0 ? classifyHeldTx() : 0;
+    if (kind == 1)
+    {
+      tuneAPRSNow("app sent an APRS frame");
+    }
+    else if (kind == 2)
+    {
+      startPacketSession("app sent modem settings or a connect frame");
+    }
+    else if ((long)(millis() - aprsTuneDueAt) >= 0)
+    {
+      tuneAPRSNow("app sent nothing");
+    }
   }
 
   if (isReady() && !rigBusy)
@@ -386,7 +405,18 @@ void Bridge::processExtendedHardwareCommand(extended_hw_cmd_t *cmd)
     if (useRigControl && btcConnected())
     {
       Log.infoln("QSY request: %l Hz", (long)cmd->data.uint32);
+      if (aprsTunePending)
+      {
+        aprsTunePending = false;
+        Log.infoln("App chose the frequency: skipping APRS tune");
+      }
       tuneDataBand(cmd->data.uint32);
+      sendHeldTx();
+    }
+    else
+    {
+      Log.warningln("QSY ignored: rig control %s, radio %s", useRigControl ? "on" : "off",
+                    btcConnected() ? "connected" : "not connected");
     }
     break;
   case extended_hw_restore_frequency:
@@ -548,6 +578,19 @@ void Bridge::onWrite(BLECharacteristic *pCharacteristic)
     return;
   }
 
+  if (appWriteLogCount < 20)
+  {
+    appWriteLogCount++;
+    uint8_t *d = pCharacteristic->getData();
+    char hex[3 * 48 + 1] = {0};
+    size_t n = len < 48 ? len : 48;
+    for (size_t i = 0; i < n; i++)
+    {
+      sprintf(&hex[3 * i], "%02X ", d[i]);
+    }
+    Log.infoln("APP > +%l ms, %d bytes: %s%s", (long)(millis() - appConnectedAt), len, hex, len > 48 ? "..." : "");
+  }
+
   extended_hw_cmd_t cmd;
   if (kissInterceptor.extractExtendedHardwareCommand(pCharacteristic->getData(), len, &cmd))
   {
@@ -555,6 +598,16 @@ void Bridge::onWrite(BLECharacteristic *pCharacteristic)
   }
   else if (btcStateMachine.isInState(btcConnectedState))
   {
+    if (aprsTunePending)
+    {
+      // Radio not tuned yet: hold the data until it is
+      if (heldTxLen + len <= sizeof(heldTx))
+      {
+        memcpy(heldTx + heldTxLen, pCharacteristic->getData(), len);
+        heldTxLen += len;
+      }
+      return;
+    }
     if (rigBusy || processingCmdQueue || !cmdQueue.isEmpty())
     {
       Log.traceln("BLE: dropping data while retuning radio");
@@ -714,6 +767,8 @@ void Bridge::bleDisconnectedExit() { stopAdvertisingBLE(); }
 void Bridge::bleConnectedEnter()
 {
   Log.infoln("BLE: app connected");
+  appWriteLogCount = 0;
+  appConnectedAt = millis();
   clearAllPendingBTCData();
 }
 
@@ -750,8 +805,11 @@ void Bridge::startSession()
 
   if (APRS_FREQUENCY_HZ)
   {
-    sessionBaseFreq = APRS_FREQUENCY_HZ;
-    tuneDataBand(APRS_FREQUENCY_HZ);
+    // Give the app a moment to ask for its own frequency (RadioMail does)
+    aprsTunePending = true;
+    aprsTuneDueAt = millis() + APRS_TUNE_DELAY_MS;
+    heldTxLen = 0;
+    Log.infoln("Watching the app for up to %d ms: APRS or packet?", APRS_TUNE_DELAY_MS);
   }
   else if (!originalKISS)
   {
@@ -772,9 +830,107 @@ void Bridge::endSession()
     Log.infoln("Session end: restoring radio");
     restoreOriginal(originalKISS);
   }
+  else if (sessionActive && btcConnected() && packetKISSOn)
+  {
+    Log.infoln("Session end: turning KISS back off");
+    rigBusy = true;
+    civ.exitKISS();
+    rigBusy = false;
+  }
+  packetKISSOn = false;
   sessionActive = false;
   haveOriginal = false;
   sessionBaseFreq = 0;
+  aprsTunePending = false;
+  heldTxLen = 0;
+}
+
+void Bridge::tuneAPRSNow(const char *why)
+{
+  aprsTunePending = false;
+  Log.infoln("APRS: tuning %l Hz (%s)", (long)APRS_FREQUENCY_HZ, why);
+  sessionBaseFreq = APRS_FREQUENCY_HZ;
+  tuneDataBand(APRS_FREQUENCY_HZ);
+  sendHeldTx();
+}
+
+/*
+  Decide what kind of app this is from the first KISS frame it sent.
+  Returns 1 for APRS (UI frame), 2 for a packet app (KISS parameter frame or
+  connected-mode AX.25 frame), 0 if the first frame is not complete yet.
+*/
+int Bridge::classifyHeldTx()
+{
+  size_t n = heldTxLen;
+  size_t i = 0;
+  while (i < n && heldTx[i] == 0xC0)
+  {
+    i++; // skip leading FENDs
+  }
+  size_t start = i;
+  while (i < n && heldTx[i] != 0xC0)
+  {
+    i++;
+  }
+  if (i >= n || i == start)
+  {
+    return 0; // no complete frame yet
+  }
+  uint8_t kissCmd = heldTx[start] & 0x0F;
+  if (kissCmd != 0x00)
+  {
+    Log.infoln("App's first frame: KISS parameter %X", kissCmd);
+    return 2;
+  }
+  // AX.25: address fields end with a byte whose low bit is set; control follows
+  for (size_t j = start + 1; j < i; j++)
+  {
+    if (heldTx[j] & 0x01)
+    {
+      if (j + 1 >= i)
+      {
+        break;
+      }
+      uint8_t control = heldTx[j + 1] & ~0x10; // ignore poll/final bit
+      Log.infoln("App's first frame: AX.25 control %X", heldTx[j + 1]);
+      return control == 0x03 ? 1 : 2;
+    }
+  }
+  Log.infoln("App's first frame: unrecognised, treating as packet app");
+  return 2;
+}
+
+void Bridge::startPacketSession(const char *why)
+{
+  aprsTunePending = false;
+  Log.infoln("Packet app (%s): leaving the frequency alone", why);
+  if (!originalKISS)
+  {
+    rigBusy = true;
+    if (civ.setKISS(true))
+    {
+      packetKISSOn = true;
+      Log.infoln("KISS on");
+    }
+    else
+    {
+      Log.errorln("Could not turn KISS on (data band must be FM)");
+    }
+    clearAllPendingBTCData();
+    rigBusy = false;
+  }
+  sendHeldTx();
+}
+
+void Bridge::sendHeldTx()
+{
+  if (heldTxLen > 0 && btcConnected())
+  {
+    Log.infoln("Sending %d held bytes from the app", heldTxLen);
+    btSerial.write(heldTx, heldTxLen);
+    setTxLinger(BYTE_TRANSMIT_TIME * heldTxLen);
+  }
+  heldTxLen = 0;
 }
 
 /*

@@ -8,7 +8,7 @@ iPhone app ──BLE KISS service──> TinyPICO ──Bluetooth Classic SPP─
 
 The ID-5200 sends KISS over Bluetooth Classic SPP. iOS apps can only use BLE devices that offer the standard BLE KISS service (`00000001-ba2a-46c9-ae49-01b0961f68bb`). The TinyPICO speaks both and passes the bytes through.
 
-**Status (v0.4.0, 2026-12-01):** tested on a TinyPICO V3 (ESP32-PICO-D4), an ID-5200, and an iPhone running APRSSwift. Auto-pairing, reconnecting after a reboot, KISS TX/RX, setting 144.390 when an app connects, and restoring the radio when it disconnects all work.
+**Status (v0.5.0, 2026-12-16):** tested on a TinyPICO V3 (ESP32-PICO-D4), an ID-5200, and an iPhone running APRSSwift and RadioMail. Auto-pairing, reconnecting after a reboot, KISS TX/RX, telling APRS apps from packet apps, setting 144.390 for APRS apps, and restoring the radio when they disconnect all work. A RadioMail connection to a station has not been completed yet: the radio transmitted the connect requests, but the station did not answer.
 
 ## How it differs from B.B. Link
 
@@ -68,18 +68,23 @@ The ID-5200 shares one Bluetooth link between KISS and CI-V. While KISS is on, t
 2. sends CI-V to address `B8`,
 3. turns KISS back on with CI-V `1A 00 01`.
 
-**When an app connects** (APRSSwift, aprs.fi, RadioMail):
-1. It saves band B's frequency, mode, duplex, offset, tone setting, repeater/TSQL tone frequencies and DTCS code, plus whether KISS was on.
-2. It sets band B to **144.390 MHz FM, simplex, tone off** (`APRS_FREQUENCY_HZ` in `Bridge.h`; set it to 0 to turn this off).
-3. It turns KISS on.
+**When an app connects,** the adapter watches what the app sends first, for up to 6 seconds (`APRS_TUNE_DELAY_MS` in `Bridge.h`). Anything the app sends during that time is held and passed on once the radio is set up.
+
+- **Packet apps (RadioMail):** the first thing sent is a KISS parameter frame (TX delay, persistence, slot time) or a connected-mode AX.25 frame. The adapter **leaves the frequency alone**, so tune band B to the station yourself. If KISS was off, it turns KISS on, and turns it back off when the app disconnects.
+- **APRS apps (APRSSwift):** the first thing sent is an APRS (UI) frame, or the app sends nothing for 6 seconds. The adapter then:
+  1. saves band B's frequency, mode, duplex, offset, tone setting, repeater/TSQL tone frequencies and DTCS code, plus whether KISS was on;
+  2. sets band B to **144.390 MHz FM, simplex, tone off** (`APRS_FREQUENCY_HZ` in `Bridge.h`; set it to 0 to turn this off);
+  3. turns KISS on.
+
+Tested 2026-12-16: RadioMail (KISS parameters at +2 s) kept 145.610. APRSSwift sent nothing for about 16 s and was tuned to 144.390 at 6 s.
 
 This works whether band B is on an MR channel or in VFO. The adapter never switches between MR and VFO, because the ID-5200 has no CI-V command to go back to MR (`08` is rejected). Instead it changes the selected channel's working settings and writes them back afterwards. Tested on an MR repeater channel (443.375, DUP+ 5 MHz, TONE 123.0): it was cleared to clean simplex during the session and restored exactly afterwards.
 
 Band A and the main-band selection are left as they were. The whole sequence takes about 0.3 s.
 
-**RadioMail QSY:** RadioMail's set-frequency requests retune band B. Its restore request goes back to 144.390.
+**Set-frequency requests:** the B.B. Link set-frequency and restore commands are still supported. RadioMail did not send them to this adapter in testing.
 
-**When the app disconnects:** band B gets back all of its saved settings, and KISS goes back to on or off as it was.
+**When an APRS app disconnects:** band B gets back all of its saved settings, and KISS goes back to on or off as it was.
 
 **Limits:**
 - Data Speed (1200/9600) and Data Band can't be changed over CI-V. Set them in the menu.
@@ -102,6 +107,8 @@ LED colours: amber means waiting for the radio, blinking blue means scanning, br
 ## Serial console commands (115200 baud)
 
 `r` reboot · `R` factory reset (clears paired radio) · `x<hex>` send raw bytes to the radio, e.g. `xFEFEB8E003FD` (CI-V read frequency); replies print as `RADIO >` when no app is connected · `v`/`V` lower/raise log level · `i` show the BLE name · `I<name>` set a new BLE name
+
+The log also shows the first 20 messages an app sends after connecting, as `APP > +<ms>, <n> bytes: <hex>`.
 
 ## Known limitations
 

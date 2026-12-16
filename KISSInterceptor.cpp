@@ -132,7 +132,7 @@ bool KISSInterceptor::extractExtendedHardwareCommand(uint8_t *buffer, size_t siz
             return true;
 
           default:
-            Log.errorln("Unknown hardware cmd");
+            Log.errorln("Unknown hardware cmd %X", unescapedBuffer[i + 2]);
             return false;
           }
         }

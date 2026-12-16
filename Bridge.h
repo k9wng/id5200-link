@@ -38,6 +38,11 @@ const uint16_t CAP_FIRMWARE_VERSION = 0x0800;
 // When an app connects, tune the data band here (FM) and turn KISS on.
 // On disconnect the band's original frequency/mode is restored. 0 = don't.
 #define APRS_FREQUENCY_HZ 144390000UL
+// After an app connects, the adapter watches what it sends first:
+// - KISS parameter frames or a connected-mode AX.25 frame (RadioMail): a packet
+//   app; the frequency is left alone.
+// - An APRS (UI) frame, or nothing for this long (APRSSwift): tune APRS.
+#define APRS_TUNE_DELAY_MS 6000
 
 DECLARE_STATE(BLEState);
 DECLARE_STATE(BTCState);
@@ -101,6 +106,19 @@ private:
   void writeBandState(const BandState &st);
   bool originalKISS = false;
   uint32_t sessionBaseFreq = 0;    // frequency to return to after a RadioMail QSY
+  bool aprsTunePending = false;    // app type not decided yet (APRS or packet)
+  unsigned long aprsTuneDueAt = 0;
+  // KISS data the app sent before the radio was tuned, sent once it is
+  uint8_t heldTx[512];
+  volatile size_t heldTxLen = 0;
+  // Debug: log the first messages an app sends after connecting
+  int appWriteLogCount = 0;
+  unsigned long appConnectedAt = 0;
+  void tuneAPRSNow(const char *why);
+  bool packetKISSOn = false;       // KISS turned on for a packet app (turn off at end)
+  void startPacketSession(const char *why);
+  int classifyHeldTx();            // 1 APRS, 2 packet app, 0 need more data
+  void sendHeldTx();
 
   void startSession();
   void endSession();
